@@ -89,6 +89,9 @@
   .kgSetPaths()
   variable <- trimws(as.character(variable))
   if(!nzchar(variable)) return("RES-NO-VAR")
+  # ⚠ LAYER MODE (2026-11-23, the donor-list category): "layers:<label>|<label>" -> the donors each data layer holds, read from the
+  # table the layer is stored in (`.kgPropertyLayers`). The agent applies the donor filter (it holds every filter shape).
+  if(startsWith(variable, "layers:")) return(.kgPropertyLayers(substring(variable, 8)))
 
   m <- .kgLoadMetaFrame(use_raw = !identical(tolower(trimws(use_raw)), "false"))
   if(is.null(m)) return("RES-NO-META")
@@ -121,6 +124,13 @@
 
   vals     <- as.character(md[[col]])
   nonblank <- !is.na(vals) & !(vals %in% c("", "NA", "NaN"))
+  # ⚠ THE DONORS BEHIND THE COUNT (2026-11-23, user: "make a list of all donors that have proteomics" -> "we need solve this
+  # category"): one row per donor of the population (after the subset), its value as text ("" when blank), so the agent lists exactly
+  # the donors this count is made of (kg_property_donors.csv, beside kg_property.csv)
+  utils::write.csv(data.frame(Variable = col,
+                              Donor = if("record_id" %in% names(md)) as.character(md[["record_id"]]) else rownames(md),
+                              Value = ifelse(nonblank, vals, ""), stringsAsFactors = FALSE),
+                   "kg_property_donors.csv", row.names = FALSE)
   ts   <- format(Sys.time(), "%Y%m%d_%H%M%S")
   safe <- function(s) gsub("[^A-Za-z0-9]", "_", substr(s, 1, 32))
 
@@ -166,4 +176,75 @@
 # ---- crash guard (.kgGuard, kg_common.R) -------------------------------------
 # The servlet calls the PUBLIC name; an R error comes back as "RES-ERR;<fn>;<message>"
 # instead of a null -> empty body, and every RES-OK / RES-NO* return passes through.
+# THE DONORS EACH DATA LAYER HOLDS (2026-11-23, user: "make a list of all donors that have proteomics" -> "think of all the similar
+# questions include different phenotypes, omics layers or genetics, we need solve this category"). One row per layer in kg_property.csv
+# (Type "layer", N donors, Detail = where it was read) and one row per donor and layer in kg_property_donors.csv. Read by the existing
+# readers: the omics tables through `.kgLayerKey` / `.kgLayerDonors` (kg_assoc.R, the donor columns every kg analysis keeps), the DNA
+# methylation table's donor columns, and the patch-seq cells of HI_tables ephys_cell, linked as kg_singlecell.R links them.
+.kgPropertyLayers <- function(spec){
+  labs <- unique(trimws(strsplit(as.character(spec), "|", fixed = TRUE)[[1]]))
+  labs <- labs[nzchar(labs)]
+  if(!length(labs)) return("RES-NO-VAR")
+  con <- DBI::dbConnect(RSQLite::SQLite(), paste0(sqlite.path, "HI_omics_v2.sqlite"))
+  on.exit(DBI::dbDisconnect(con), add = TRUE)
+  ep <- NULL
+  .ephys <- function(){
+    if(is.null(ep)){
+      ht <- DBI::dbConnect(RSQLite::SQLite(), paste0(sqlite.path, "HI_tables.sqlite"))
+      ep <<- DBI::dbGetQuery(ht, "SELECT cell_id, record_id FROM ephys_cell")
+      DBI::dbDisconnect(ht)
+    }
+    ep
+  }
+  summ <- list(); dons <- list()
+  for(lab in labs){
+    d <- tolower(lab); ids <- character(0); key <- NA_character_
+    if(grepl("patch-seq|patchseq", d)){
+      # the per-cell table also holds cells from donors outside the cohort (MEASURED 11-23: 2,492 cells of 52 HPAP donors beside
+      # 2,507 cells of 61 HumanIslets donors); only cohort donors (R<number>) are listed, and the others are said
+      e <- .ephys(); key <- "patchseq_cells"; own <- grepl("^R[0-9]+$", as.character(e$record_id))
+      ids <- unique(as.character(e$record_id[own]))
+      detail <- sprintf("the donors of the %d patch-seq cells from HumanIslets donors in the per-cell table (another %d cells there come from %d donors outside the cohort, e.g. HPAP)",
+                        sum(own), sum(!own), length(unique(as.character(e$record_id[!own]))))
+    } else if(grepl("single-cell", d)){
+      e <- .ephys(); key <- "patchseq_rna"
+      fs <- list.files(h5.v2.path, pattern = "^sc_.*\\.h5$", full.names = TRUE)
+      cells <- unique(unlist(lapply(fs, function(f){
+        x <- try(as.character(rhdf5::h5read(f, "meta/cells/cellid")), silent = TRUE)
+        if(inherits(x, "try-error")) character(0) else x })))
+      try(rhdf5::H5close(), silent = TRUE)
+      hit <- e[as.character(e$cell_id) %in% cells, , drop = FALSE]
+      own <- grepl("^R[0-9]+$", as.character(hit$record_id))
+      ids <- unique(as.character(hit$record_id[own]))
+      detail <- sprintf("the donors of the %d patch-seq cells with a transcriptome from HumanIslets donors (%d of the %d transcriptome cells; the other %d come from donors outside the cohort, e.g. HPAP, or link to no donor)",
+                        sum(own), sum(own), length(cells), length(cells) - sum(own))
+    } else if(grepl("methylation", d)){
+      key <- "methylation"
+      mc <- DBI::dbConnect(RSQLite::SQLite(), paste0(sqlite.path, "HI_methylation.sqlite"))
+      f <- try(DBI::dbListFields(mc, "proc_methylation_M"), silent = TRUE); DBI::dbDisconnect(mc)
+      ids <- if(inherits(f, "try-error")) character(0) else grep("^R[0-9]+$", f, value = TRUE)
+      detail <- "the donors of the DNA methylation table"
+    } else {
+      key <- .kgLayerKey(lab)
+      keys <- if(identical(key, "pbrna")) c("pbrna_alpha", "pbrna_beta")
+              else if(grepl("metabolom", d)) .kgMetaboliteLayerKeys else key
+      keys <- keys[vapply(keys, function(k) !is.null(.kgScreenLayer(k)), logical(1))]
+      if(!length(keys)) next
+      ids <- unique(unlist(lapply(keys, function(k) .kgLayerDonors(con, k))))
+      detail <- sprintf("the donors of the %s table", paste(vapply(keys, function(k) .kgScreenLayer(k)[1], ""), collapse = " / "))
+      key <- paste(keys, collapse = ",")
+    }
+    ids <- sort(unique(ids[grepl("^R[0-9]+$", ids)]))
+    summ[[lab]] <- data.frame(Variable = lab, Type = "layer", Level = key, N = length(ids), Mean = NA_real_, Min = NA_real_,
+                              Max = NA_real_, Denominator = NA_integer_, Subset = "all", Detail = detail, stringsAsFactors = FALSE)
+    if(length(ids)) dons[[lab]] <- data.frame(Variable = lab, Donor = ids, Value = key, stringsAsFactors = FALSE)
+  }
+  if(!length(summ)) return("RES-NO-VAR")
+  utils::write.csv(do.call(rbind, summ), "kg_property.csv", row.names = FALSE)
+  utils::write.csv(if(length(dons)) do.call(rbind, dons)
+                   else data.frame(Variable = character(0), Donor = character(0), Value = character(0)),
+                   "kg_property_donors.csv", row.names = FALSE)
+  paste0("RES-OK;", length(summ))
+}
+
 kgProperty <- function(...) .kgGuard("kgProperty", .kgPropertyImpl, ...)

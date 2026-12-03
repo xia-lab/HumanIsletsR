@@ -305,17 +305,28 @@
 # fitted on it with the same covariates (continuous: lm(measure ~ score + covariates), the slope is per SD of score; a group:
 # lm(score ~ group + covariates)); the plotted value is the measure adjusted for those covariates (residual + mean, as p24 draws it).
 # The set's ANSWER stays fry's P; this fit is only what the plot shows. NULL when it cannot be computed (the fry row is unaffected).
-.kgPcScores <- function(X, d, cn, ptype, lvl = ""){
+# ⚠ THE PC PART DEPENDS ONLY ON X (2026-11-17): the score is over every donor X carries, so it is the same for every measure of a
+# layer. MEASURED: recomputed for each of 20 measures x 4 layers = 5.2 s of the inflammation call. `.kgPcScore1` is that part, code
+# unchanged; the targeted loop computes it once per layer and passes it in (`pc1`); without `pc1` it is computed here, as before.
+.kgPcScore1 <- function(X){
   tryCatch({
     Xa <- X; storage.mode(Xa) <- "double"
     k <- rowSums(!is.na(Xa)) >= max(9, 0.9 * ncol(Xa)) & apply(Xa, 1, function(v) isTRUE(stats::sd(v, na.rm = TRUE) > 0))
     Xa <- Xa[k, , drop = FALSE]
-    if(nrow(Xa) < 3 || ncol(Xa) < 10) return(NULL)
+    if(nrow(Xa) < 3 || ncol(Xa) < 10) return(list(ok = FALSE))
     if(anyNA(Xa)) Xa[is.na(Xa)] <- rowMeans(Xa, na.rm = TRUE)[row(Xa)[is.na(Xa)]]
     Z <- t(scale(t(Xa)))
     pc <- stats::prcomp(t(Z))$x[, 1]
     if(isTRUE(stats::cor(pc, colMeans(Z)) < 0)) pc <- -pc
-    sc <- stats::setNames(as.numeric(scale(pc)), colnames(Z))
+    list(ok = TRUE, sc = stats::setNames(as.numeric(scale(pc)), colnames(Z)), nf = nrow(Xa))
+  }, error = function(e) list(ok = FALSE))
+}
+
+.kgPcScores <- function(X, d, cn, ptype, lvl = "", pc1 = NULL){
+  if(is.null(pc1)) pc1 <- .kgPcScore1(X)
+  if(!isTRUE(pc1$ok)) return(NULL)
+  tryCatch({
+    sc <- pc1$sc
     don <- intersect(rownames(d), names(sc))
     if(length(don) < 10) return(NULL)
     dd <- d[don, , drop = FALSE]; dd$.score <- sc[don]
@@ -332,11 +343,11 @@
     data.frame(record_id = don, group = as.character(dd$.ph), score = signif(dd$.score, 5),
                predicted = don %in% .GlobalEnv$.kg_pred_ids, adj = signif(as.numeric(adj), 6), score_kind = "pc1",
                fit_est = if(ok) signif(cf[j, 1], 4) else NA_real_, fit_p = if(ok) signif(cf[j, 4], 4) else NA_real_,
-               fit_n = nrow(dd), n_features = nrow(Xa), stringsAsFactors = FALSE)
+               fit_n = nrow(dd), n_features = pc1$nf, stringsAsFactors = FALSE)
   }, error = function(e) NULL)
 }
 
-.kgFrySet <- function(X, phv, cvd, ptype, lvl = "", ref = "", minN = 10){
+.kgFrySet <- function(X, phv, cvd, ptype, lvl = "", ref = "", minN = 10, pc1 = NULL){
   don <- intersect(colnames(X), names(phv))
   if(!is.null(cvd) && ncol(cvd)) don <- intersect(don, rownames(cvd))
   if(length(don) < minN) return(NULL)
@@ -351,7 +362,10 @@
     d$.ph <- factor(v, levels = c(ref, lvl))
   }
   d <- droplevels(d[stats::complete.cases(d), , drop = FALSE])     # only the levels these donors carry (full-rank design)
-  if(nrow(d) < minN || (ptype != "cont" && min(table(d$.ph)) < 2)) return(NULL)
+  # ⚠ BOTH GROUPS MUST HAVE DONORS HERE (2026-11-17, D5): `droplevels` above removes a group with no donors on this layer, and
+  # `min(table())` then sees one group and passes - model.matrix stopped the WHOLE call ("contrasts can be applied only to factors
+  # with 2 or more levels", HLA class I x Type1-None: 18 Type1 donors in all). No set row for this layer x measure, as the cell.
+  if(nrow(d) < minN || (ptype != "cont" && (nlevels(d$.ph) < 2 || min(table(d$.ph)) < 2))) return(NULL)
   Xs <- X[, rownames(d), drop = FALSE]; storage.mode(Xs) <- "double"
   k <- rowSums(!is.na(Xs)) >= max(9, 0.9 * ncol(Xs)) &
        apply(Xs, 1, function(v) isTRUE(stats::sd(v, na.rm = TRUE) > 0))
@@ -367,7 +381,7 @@
   if(inherits(fr, "try-error") || !NROW(fr)) return(NULL)
   list(N = nrow(d), NGenes = nrow(Xs), Direction = as.character(fr$Direction[1]), P = as.numeric(fr$PValue[1]),
        NPred = sum(rownames(d) %in% .GlobalEnv$.kg_pred_ids),
-       Scores = .kgPcScores(X, d, cn, ptype, lvl))                    # display only (see `.kgPcScores`)
+       Scores = .kgPcScores(X, d, cn, ptype, lvl, pc1))               # display only (see `.kgPcScores`)
 }
 
 .kgSetRow <- function(s, layer, ph, cvn, pt, contrast, subset_note, method = "fry")
@@ -407,7 +421,10 @@
     d$.ph <- factor(v, levels = c(ref, lvl))
   }
   d <- droplevels(d[stats::complete.cases(d), , drop = FALSE])
-  if(nrow(d) < minN || (ptype != "cont" && min(table(d$.ph)) < 2)) return(NULL)
+  # ⚠ BOTH GROUPS MUST HAVE DONORS HERE (2026-11-17, D5): `droplevels` above removes a group with no donors on this layer, and
+  # `min(table())` then sees one group and passes - model.matrix stopped the WHOLE call ("contrasts can be applied only to factors
+  # with 2 or more levels", HLA class I x Type1-None: 18 Type1 donors in all). No set row for this layer x measure, as the cell.
+  if(nrow(d) < minN || (ptype != "cont" && (nlevels(d$.ph) < 2 || min(table(d$.ph)) < 2))) return(NULL)
   X <- Xall[, rownames(d), drop = FALSE]; storage.mode(X) <- "double"
   if(!is.null(genes)){
     gi <- rep(seq_along(genes), lengths(genes)); gg <- toupper(trimws(unlist(genes)))
@@ -442,6 +459,237 @@
 .kgSetScores <- function(s, layer, ph){
   if(is.null(s) || is.null(s$Scores) || !nrow(s$Scores)) return(NULL)
   data.frame(Layer = layer, Phenotype = ph, s$Scores, stringsAsFactors = FALSE)
+}
+
+# ---- WHICH PATHWAYS VARY MOST FROM DONOR TO DONOR (set_test = "variability", 2026-11-13 / 14) ---------------------------------------
+# User 2026-11-13 ("yes b"; covariates: "default covariates, but need clear tell user"; 10-500 members; through kgAssoc) and 2026-11-14
+# ("A, dry run": GO BP / GO MF on the panel's Run, RNA-seq + proteomics when no layer is named, other gene layers on Run - the pathway
+# panel's design). "What are the most variable pathways by bulk protein expression among non-diabetic donors?" asks which pathways differ
+# most between the donors of ONE group - no measure, no second group. One or several gene layers, each scored and tested ON ITS OWN from
+# the same seed (a layer's numbers do not depend on which others ran with it); the donor subset and covariates as every kgAssoc call
+# (`subset`, `covariates`; "default" = `.kgAssocDefaultCovs`); the library in `features` ("library:kegg,reactome", go_bp, go_mf).
+#   1 the layer's features measured in >= max(9, 90%) of the donors and varying; gaps take the feature's mean (`.kgRelScoreSet`)
+#   2 the covariates' effect removed from every feature (one least-squares fit for all features; constant covariates dropped)
+#   3 features -> genes (Entrez, the libraries' key; several rows of one gene averaged); each gene standardised across the donors; each
+#     donor's shift over all genes removed (`.kgRelScoreSet`'s step)
+#   4 score per donor per pathway = the sum of its members' values / sqrt(members) - the z-score score (Lee et al. 2008; GSVA `zscore`; the
+#     same score as `.kgRelScoreSet`) WITHOUT its final rescaling: members that vary independently give a spread of about 1 at any size,
+#     members that rise and fall together across the donors spread more
+#   5 rank by the score's SD across the donors; test the members' mean covariance (exact, from the SD and the members' own variances)
+#     against 1,000 random gene sets of about the same size from the same layer (16 size bins on a log scale; each bin's draws summed as
+#     one sparse matrix product, 2026-11-14 "(c)"); p = (1 + random sets at least as large) / 1,001; Benjamini-Hochberg within each
+#     layer and library
+# Writes kg_set_var.csv (one row per layer x pathway, widest spread first within each layer and library; `Covariates` and `Method` say what
+# was removed) and kg_set_var_scores.csv (the donor scores of the 50 widest pathways per layer and library - the panel draws at most 50 -
+# with the layer). A layer with too few donors in the subset is left out. "RES-OK;<rows>".
+.kgSetVarMethod <- "pathway score per donor (z-score, Lee et al. 2008), its spread across the donors; the members' co-variation tested against 1,000 random gene sets of the same size"
+.kgSetVariability <- function(features, layers, covariates, subset, minN, m, db.path,
+                              nrand = 1000L, size_lo = 10L, size_hi = 500L, seed = 20261113L, nscore = 50L){
+  libs <- tolower(trimws(strsplit(sub("^\\s*library:", "", features), "[,;]")[[1]]))
+  libs <- unique(libs[libs %in% c("kegg", "reactome", "go_bp", "go_mf")]); if(!length(libs)) return("RES-NO-LIBRARY")
+  lks <- tolower(trimws(strsplit(layers, "[,;]")[[1]])); lks <- unique(lks[lks %in% .kgGeneLayerKeys])
+  if(!length(lks)) return("RES-NO-LAYER")
+  rec <- as.character(m[["record_id"]]); keep_ids <- rec; subset_note <- "all donors"
+  if(!identical(subset, "all") && nzchar(subset)){
+    msub <- .kgDonorSubset(m, subset); if(is.null(msub)) return("RES-NO-SUBSET")
+    keep_ids <- as.character(msub[["record_id"]]); subset_note <- subset
+  }
+  keep_ids <- keep_ids[!is.na(keep_ids)]
+  covs <- if(covariates %in% c("none", "NA", "")) character(0)
+          else if(identical(covariates, "default")) .kgAssocDefaultCovs
+          else trimws(strsplit(covariates, "[,;]")[[1]])
+  covs <- unique(covs[nzchar(covs) & covs %in% names(m)])
+  if(exists(".Random.seed", envir = .GlobalEnv)){
+    old_seed <- get(".Random.seed", envir = .GlobalEnv)
+    on.exit(assign(".Random.seed", old_seed, envir = .GlobalEnv), add = TRUE)
+  }
+  con <- DBI::dbConnect(RSQLite::SQLite(), db.path); on.exit(DBI::dbDisconnect(con), add = TRUE)
+  LBS <- lapply(stats::setNames(libs, libs), .kgLoadLibrary)
+  brk <- unique(round(exp(seq(log(size_lo), log(size_hi), length.out = 17))))
+  rows <- list(); sco <- list(); ntest <- 0L; few <- character(0)
+  for(lk in lks){
+    lp <- .kgScreenLayer(lk)
+    L <- .kgLoadLayerMatrix(con, lp[1], lp[2]); if(is.null(L)) next
+    don <- intersect(colnames(L$mat), keep_ids)
+    cvd <- NULL
+    if(length(covs)){
+      cvd <- .kgCoerce(m, covs); rownames(cvd) <- rec
+      cvd <- cvd[intersect(don, rownames(cvd)), , drop = FALSE]
+      cvd <- cvd[stats::complete.cases(cvd), , drop = FALSE]
+      don <- intersect(don, rownames(cvd))
+    }
+    if(length(don) < minN){ few <- c(few, lk); next }
+    X <- L$mat[, don, drop = FALSE]; storage.mode(X) <- "double"
+    k <- rowSums(!is.na(X)) >= max(9, 0.9 * ncol(X)) & apply(X, 1, function(v) isTRUE(stats::sd(v, na.rm = TRUE) > 0))
+    X <- X[k, , drop = FALSE]
+    if(anyNA(X)) X[is.na(X)] <- rowMeans(X, na.rm = TRUE)[row(X)[is.na(X)]]
+    cn <- character(0)
+    if(!is.null(cvd)){
+      cn <- .kgVaryingCovs(cvd[don, , drop = FALSE], names(cvd))
+      if(length(cn)){
+        D <- stats::model.matrix(stats::as.formula(paste("~", paste(sprintf("`%s`", cn), collapse = " + "))),
+                                 data = cvd[don, cn, drop = FALSE])
+        X <- t(stats::lm.fit(D, t(X))$residuals)
+        colnames(X) <- don
+      }
+    }
+    ent <- as.character(L$info$Gene_ID[match(rownames(X), L$info$FeatureId)])
+    ok <- !is.na(ent) & nzchar(ent) & ent != "NA"
+    X <- X[ok, , drop = FALSE]; ent <- ent[ok]
+    if(nrow(X) < 2L * size_hi) next
+    G <- rowsum(X, ent) / as.vector(rowsum(rep(1, length(ent)), ent))
+    G <- G[apply(G, 1, function(v) isTRUE(stats::sd(v) > 0)), , drop = FALSE]
+    Z <- t(scale(t(G))); Z <- sweep(Z, 2, colMeans(Z)); vv <- apply(Z, 1, stats::var)
+    symOf <- as.character(L$info$Symbol[match(rownames(Z), as.character(L$info$Gene_ID))])   # the members' names (driving features)
+    set.seed(seed)                                   # each layer from the same seed: its numbers do not depend on the other layers
+    covs_txt <- if(length(cn)) paste(cn, collapse = ",") else "none"
+    meth <- if(length(cn)) paste0(.kgSetVarMethod, "; the effect of ", paste(cn, collapse = ", "), " removed first") else .kgSetVarMethod
+    for(lib in libs){
+      LB <- LBS[[lib]]; if(is.null(LB)) next
+      sets <- lapply(LB$sets, function(s) intersect(as.character(s), rownames(Z)))
+      ks <- lengths(sets); use <- which(ks >= size_lo & ks <= size_hi); if(!length(use)) next
+      sc <- vapply(use, function(i) colSums(Z[sets[[i]], , drop = FALSE]) / sqrt(ks[i]), numeric(ncol(Z)))
+      if(is.null(dim(sc))) sc <- matrix(sc, ncol = length(use))
+      sdv <- apply(sc, 2, stats::sd)
+      cbar <- (ks[use] * sdv^2 - vapply(use, function(i) sum(vv[sets[[i]]]), numeric(1))) / (ks[use] * (ks[use] - 1))
+      rbar <- cbar / vapply(use, function(i) mean(vv[sets[[i]]]), numeric(1))
+      bin <- findInterval(ks[use], brk, rightmost.closed = TRUE, all.inside = TRUE)
+      pv <- numeric(length(use))
+      for(b in sort(unique(bin))){
+        jj <- which(bin == b); kb <- as.integer(round(stats::median(ks[use][jj])))
+        idx <- vapply(seq_len(nrand), function(r) sample.int(nrow(Z), kb), integer(kb))
+        if(requireNamespace("Matrix", quietly = TRUE)){
+          M <- Matrix::sparseMatrix(i = as.vector(idx), j = rep(seq_len(nrand), each = kb), x = 1, dims = c(nrow(Z), nrand))
+          Sm <- as.matrix(Matrix::crossprod(M, Z)) / sqrt(kb)
+          vs <- apply(Sm, 1, stats::var)
+        } else {
+          vs <- vapply(seq_len(nrand), function(r) stats::var(colSums(Z[idx[, r], , drop = FALSE]) / sqrt(kb)), numeric(1))
+        }
+        nul <- (kb * vs - colSums(matrix(vv[idx], nrow = kb))) / (kb * (kb - 1))
+        pv[jj] <- (1 + vapply(cbar[jj], function(x) sum(nul >= x), numeric(1))) / (nrand + 1)
+      }
+      term <- if(!is.null(LB$term) && length(LB$term) == length(LB$sets)) as.character(LB$term)[use] else names(LB$sets)[use]
+      pid <- if(is.null(names(LB$sets))) rep(NA_character_, length(use)) else names(LB$sets)[use]
+      # DRIVING FEATURES (2026-11-14, the pathway panel's detail card): each member's share of the score's spread across the donors,
+      # cov(member, score) / (sqrt(k) * var(score)) - the shares add up to 1 - and the members with MORE THAN AN EQUAL SHARE (1/k),
+      # largest first; their number and the first 25 names. Deterministic (no random draw), so every other column is unchanged.
+      drv <- vapply(seq_along(use), function(j){
+        mi <- match(sets[[use[j]]], rownames(Z)); k <- length(mi); s <- sc[, j]
+        sh <- as.vector(Z[mi, , drop = FALSE] %*% (s - mean(s))) / (ncol(Z) - 1) / (sqrt(k) * stats::var(s))
+        o <- order(-sh); o <- o[is.finite(sh[o]) & sh[o] > 1 / k]
+        g <- symOf[mi[o]]; bad <- is.na(g) | !nzchar(g) | g == "NA"; g[bad] <- rownames(Z)[mi[o]][bad]
+        g <- gsub(";", "/", g, fixed = TRUE)   # a protein group's several genes ("CBS;CBSL") stay ONE feature: "CBS/CBSL"
+        paste0(length(o), "\t", paste(utils::head(g, 25), collapse = ";"))
+      }, character(1))
+      df <- data.frame(Layer = lk, Library = lib, Pathway = term, Pathway_ID = pid, N_donors = length(don),
+                       N_members = ks[use], SD = signif(sdv, 4), Mean_member_correlation = signif(rbar, 4),
+                       P_value = signif(pv, 4), Adjusted_p_value = signif(stats::p.adjust(pv, "BH"), 4),
+                       Subset = subset_note, Covariates = covs_txt, Method = meth,
+                       N_driving = as.integer(sub("\t.*$", "", drv)), Driving_features = sub("^[^\t]*\t", "", drv), stringsAsFactors = FALSE)
+      rows[[length(rows) + 1]] <- df[order(-df$SD), , drop = FALSE]; ntest <- ntest + nrow(df)
+      for(t in utils::head(order(-sdv), nscore))
+        sco[[length(sco) + 1]] <- data.frame(record_id = colnames(Z), Layer = lk, Library = lib, Pathway = term[t],
+                                             score = signif(sc[, t], 4), stringsAsFactors = FALSE)
+    }
+  }
+  if(!length(rows)) return(if(length(few) == length(lks)) "RES-FEW-DONORS" else "RES-NO-SETS")
+  utils::write.csv(do.call(rbind, rows), "kg_set_var.csv", row.names = FALSE)
+  utils::write.csv(do.call(rbind, sco), "kg_set_var_scores.csv", row.names = FALSE)
+  paste0("RES-OK;", ntest)
+}
+
+# ---- WHICH FEATURES VARY MOST FROM DONOR TO DONOR (set_test = "feature_variability", 2026-11-15) ----------------------------------
+# User 2026-11-15 ("maybe add new one? feature_variability? as nothing fit it now" -> "Yes, build it"; ranking "Yes, plain spread"):
+# "Which genes vary the most among lean donors?" asks which single features differ most between the donors of ONE group - no
+# measure, no second group, no pathway. The ranking is the bulk practice (user: "we need follow the common practice, not invent
+# something new"): the features' SD on their log scale, as DESeq2 picks its most variable genes on variance-stabilised data; every
+# stored layer is on a log scale. The donor subset and covariates as every kgAssoc call (`subset`, `covariates`; "default" =
+# `.kgAssocDefaultCovs`). Gene, metabolite and flux layers (contaminants and DNA methylation load another way and are not taken here).
+#   1 the layer's features measured in >= max(9, 90%) of the donors and varying; gaps take the feature's mean (F38's step 1)
+#   2 the covariates' effect removed from every feature (one least-squares fit for all features; constant covariates dropped, F38's
+#     step 2)
+#   3 rank by the SD of each feature's adjusted values across the donors; the mean of its measured values is reported beside it
+# No significance test: one value per donor gives no measure of noise, so the list is a ranking only, and `Method` says so.
+# Writes kg_feature_var.csv (the first `ntop` features of each layer, largest SD first); returns "RES-OK;<features ranked>".
+.kgFeatVarMethod <- paste0("features ranked by the SD of their log values across the donors, the bulk practice for the most variable ",
+                           "features (as DESeq2 on variance-stabilised data); a ranking only, with no significance test, because one ",
+                           "value per donor gives no measure of noise")
+.kgFeatureVariability <- function(layers, covariates, subset, minN, m, db.path, ntop = 500L, nscore = 50L, focus = ""){
+  lks <- tolower(trimws(strsplit(layers, "[,;]")[[1]]))
+  lks <- unique(lks[lks %in% c(.kgGeneLayerKeys, .kgMetaboliteLayerKeys, .kgFluxLayerKeys)])
+  if(!length(lks)) return("RES-NO-LAYER")
+  rec <- as.character(m[["record_id"]]); keep_ids <- rec; subset_note <- "all donors"
+  if(!identical(subset, "all") && nzchar(subset)){
+    msub <- .kgDonorSubset(m, subset); if(is.null(msub)) return("RES-NO-SUBSET")
+    keep_ids <- as.character(msub[["record_id"]]); subset_note <- subset
+  }
+  keep_ids <- keep_ids[!is.na(keep_ids)]
+  covs <- if(covariates %in% c("none", "NA", "")) character(0)
+          else if(identical(covariates, "default")) .kgAssocDefaultCovs
+          else trimws(strsplit(covariates, "[,;]")[[1]])
+  covs <- unique(covs[nzchar(covs) & covs %in% names(m)])
+  con <- DBI::dbConnect(RSQLite::SQLite(), db.path); on.exit(DBI::dbDisconnect(con), add = TRUE)
+  rows <- list(); sco <- list(); ntest <- 0L; few <- character(0)
+  for(lk in lks){
+    lp <- .kgScreenLayer(lk)
+    L <- .kgLoadLayerMatrix(con, lp[1], lp[2]); if(is.null(L)) next
+    don <- intersect(colnames(L$mat), keep_ids)
+    cvd <- NULL
+    if(length(covs)){
+      cvd <- .kgCoerce(m, covs); rownames(cvd) <- rec
+      cvd <- cvd[intersect(don, rownames(cvd)), , drop = FALSE]
+      cvd <- cvd[stats::complete.cases(cvd), , drop = FALSE]
+      don <- intersect(don, rownames(cvd))
+    }
+    if(length(don) < minN){ few <- c(few, lk); next }
+    X <- L$mat[, don, drop = FALSE]; storage.mode(X) <- "double"
+    k <- rowSums(!is.na(X)) >= max(9, 0.9 * ncol(X)) & apply(X, 1, function(v) isTRUE(stats::sd(v, na.rm = TRUE) > 0))
+    X <- X[k, , drop = FALSE]; if(!nrow(X)) next
+    mu <- rowMeans(X, na.rm = TRUE)
+    nas <- is.na(X)                                   # the donors a feature was not measured in (the donor view leaves them out)
+    if(anyNA(X)) X[is.na(X)] <- mu[row(X)[is.na(X)]]
+    cn <- character(0)
+    if(!is.null(cvd)){
+      cn <- .kgVaryingCovs(cvd[don, , drop = FALSE], names(cvd))
+      if(length(cn)){
+        D <- stats::model.matrix(stats::as.formula(paste("~", paste(sprintf("`%s`", cn), collapse = " + "))),
+                                 data = cvd[don, cn, drop = FALSE])
+        X <- t(stats::lm.fit(D, t(X))$residuals)
+        colnames(X) <- don
+      }
+    }
+    sdv <- apply(X, 1, stats::sd); o <- order(-sdv)
+    nm <- as.character(L$info$Symbol[match(rownames(X), L$info$FeatureId)])
+    bad <- is.na(nm) | !nzchar(nm) | nm == "NA"; nm[bad] <- rownames(X)[bad]
+    nm <- gsub(";", "/", nm, fixed = TRUE)             # a protein group's several genes ("CBS;CBSL") stay ONE feature: "CBS/CBSL"
+    covs_txt <- if(length(cn)) paste(cn, collapse = ",") else "none"
+    meth <- if(length(cn)) paste0(.kgFeatVarMethod, "; the effect of ", paste(cn, collapse = ", "), " removed first") else .kgFeatVarMethod
+    df <- data.frame(Layer = lk, Rank = seq_along(o), Feature = nm[o], Feature_ID = rownames(X)[o], N_donors = length(don),
+                     N_features = nrow(X), SD = signif(sdv[o], 4), Mean = signif(mu[o], 4), Subset = subset_note,
+                     Covariates = covs_txt, Method = meth, stringsAsFactors = FALSE)
+    rows[[length(rows) + 1]] <- utils::head(df, ntop); ntest <- ntest + nrow(X)
+    # THE NAMED FEATURE (2026-11-23, "How does TCF7L2 vary among non-diabetic donors?"): its own row and its donor values, also
+    # when it ranks beyond the first `ntop` rows / the `nscore` donor views; with no feature named nothing changes
+    fpos <- integer(0)
+    if(nzchar(focus)){
+      ft <- toupper(trimws(strsplit(focus, "[,;]")[[1]])); ft <- ft[nzchar(ft)]
+      fpos <- which(toupper(df$Feature) %in% ft | toupper(df$Feature_ID) %in% ft)
+      if(length(fpos[fpos > ntop])) rows[[length(rows) + 1]] <- df[fpos[fpos > ntop], , drop = FALSE]
+    }
+    # THE DONOR VIEW (2026-11-15, user: "add the donor view too"): every MEASURED donor's value for the first `nscore` features, on the
+    # feature's own log scale with the covariates' effect removed and its mean kept (as limma's removeBatchEffect keeps it) - the values
+    # the SD above is computed on. A donor whose gap was filled only to fit the covariates is left out.
+    for(t in unique(c(utils::head(o, nscore), o[fpos]))){
+      v <- if(length(cn)) X[t, ] + mu[t] else X[t, ]
+      ms <- !nas[t, ]
+      sco[[length(sco) + 1]] <- data.frame(record_id = don[ms], Layer = lk, Feature = nm[t], Feature_ID = rownames(X)[t],
+                                           value = signif(v[ms], 4), stringsAsFactors = FALSE)
+    }
+  }
+  if(!length(rows)) return(if(length(few) == length(lks)) "RES-FEW-DONORS" else "RES-NO-FEATURES")
+  utils::write.csv(do.call(rbind, rows), "kg_feature_var.csv", row.names = FALSE)
+  if(length(sco)) utils::write.csv(do.call(rbind, sco), "kg_feature_var_scores.csv", row.names = FALSE)
+  paste0("RES-OK;", ntest)
 }
 
 .kgAssocImpl <- function(features = "", phenotypes = "",
@@ -490,6 +738,12 @@
     contrast <- paste0(g$labels[1], "-", g$labels[2]); ct_lvl <- g$labels[1]; ct_ref <- g$labels[2]
   }
   meta_names <- names(m); rec <- as.character(m[["record_id"]])
+  # ⚠ WHICH PATHWAYS VARY MOST (2026-11-13, `set_test = "variability"`, see `.kgSetVariability`): no phenotype, no feature list
+  if(identical(tolower(trimws(set_test)), "variability"))
+    return(.kgSetVariability(features, layers, covariates, subset, minN, m, db.path))
+  # ⚠ WHICH FEATURES VARY MOST (2026-11-15, `set_test = "feature_variability"`, see `.kgFeatureVariability`): no phenotype
+  if(identical(tolower(trimws(set_test)), "feature_variability"))
+    return(.kgFeatureVariability(layers, covariates, subset, minN, m, db.path, focus = features))
 
   # ---- phenotypes: expand parents -> leaves; "all" -> all catalogue leaves ----
   ptoks   <- trimws(strsplit(phenotypes, "[,;]")[[1]]); ptoks <- ptoks[nzchar(ptoks)]
@@ -720,6 +974,22 @@
       # name, so map it back to the short key the resolver understands.
       meth    <- .kgAssocMethod(method, .kgLayerKey(la$display), is_screen)
       cellfun <- if(identical(meth, "kendall")) .kgKendallCell else .kgLmCell
+      # ⚠ THE LAYER'S PLAIN FEATURES FITTED AT ONCE, PER PHENOTYPE (2026-11-17, `.kgLmBatch`): MEASURED 15,852 one-feature lm cells
+      # (~95 s) on the inflammation answer. A plain feature's cell is read from the batch; a joint or ratio feature, a Kendall layer,
+      # the omnibus and any batch failure take the cell, as before.
+      BB <- list()
+      if(!identical(meth, "kendall")){                                  # every layer whose cell is `.kgLmCell`
+        plain <- vapply(feats[idx], function(f) is.null(f$joint) && is.null(f$ratio), logical(1))
+        rr <- unique(rpos[plain & !is.na(rpos)])
+        if(length(rr)){
+          Ymat <- FR$mat[rr, dcommon, drop = FALSE]
+          for(ph in phenos){
+            pp <- P[[ph]]
+            bt <- try(.kgLmBatch(Ymat, pp$phv, pp$cvd, pp$pt, ct_lvl, ct_ref, minN), silent = TRUE)
+            if(!inherits(bt, "try-error") && !is.null(bt)) BB[[ph]] <- list(rows = rr, res = bt)
+          }
+        }
+      }
 
       for(j in seq_along(idx)){
         f  <- feats[[idx[j]]]
@@ -746,16 +1016,29 @@
           ri <- rpos[j]; if(is.na(ri)) next
           y  <- FR$mat[ri, dcommon]; names(y) <- dcommon; sym <- FR$symbol[ri]
         }
+        # ⚠ ONE data.frame PER FEATURE, NOT PER CELL (2026-11-17): MEASURED 15,852 one-row data.frames + their rbind = 22.8 s of
+        # the inflammation call. The cells are collected over the measures and the feature's rows built once - the same columns,
+        # values and order (layer -> feature -> measure).
+        R1 <- list()
         for(ph in phenos){
           pp <- P[[ph]]; pt <- pp$pt; cvn <- pp$cvn
-          cell <- cellfun(y, pp$phv, pp$cvd, pt, ct_lvl, ct_ref, minN); if(is.null(cell)) next
-          rows[[length(rows)+1]] <- data.frame(
-            Feature = f$token, Symbol = sym, Entity = f$etype, Layer = la$display, Phenotype = ph,
-            N = cell$N, Effect = signif(cell$Effect, 3), EffectType = cell$EffectType,
-            Statistic = signif(cell$t, 3), P_value = signif(cell$P, 4),
-            Direction = cell$Direction,
+          cell <- if(is.null(f$ratio) && !is.null(BB[[ph]])) .kgBatchCell(BB[[ph]], ri)
+                  else cellfun(y, pp$phv, pp$cvd, pt, ct_lvl, ct_ref, minN)
+          if(is.null(cell)) next
+          R1[[length(R1)+1]] <- list(
+            Phenotype = ph, N = cell$N, Effect = signif(cell$Effect, 3), EffectType = cell$EffectType,
+            Statistic = signif(cell$t, 3), P_value = signif(cell$P, 4), Direction = cell$Direction,
             Covariates = if(length(cvn)) paste(cvn, collapse = ",") else "none",
-            Comparison = if(pt == "disc") (if(nzchar(contrast)) contrast else paste0("auto(", cell$EffectType, ")")) else "continuous",
+            Comparison = if(pt == "disc") (if(nzchar(contrast)) contrast else paste0("auto(", cell$EffectType, ")")) else "continuous")
+        }
+        if(length(R1)){
+          .col <- function(nm) unlist(lapply(R1, function(z) z[[nm]]), use.names = FALSE)
+          stopifnot(all(lengths(lapply(names(R1[[1]]), .col)) == length(R1)))    # one value per cell, every column
+          rows[[length(rows)+1]] <- data.frame(
+            Feature = f$token, Symbol = sym, Entity = f$etype, Layer = la$display, Phenotype = .col("Phenotype"),
+            N = .col("N"), Effect = .col("Effect"), EffectType = .col("EffectType"),
+            Statistic = .col("Statistic"), P_value = .col("P_value"),
+            Direction = .col("Direction"), Covariates = .col("Covariates"), Comparison = .col("Comparison"),
             Subset = subset_note, Method = meth, stringsAsFactors = FALSE)
         }
       }
@@ -770,8 +1053,9 @@
         }
       } else if(do_set){
         sx <- FR$mat[intersect(rownames(FR$mat), read_vals), dcommon, drop = FALSE]
+        pc1 <- .kgPcScore1(sx)                                   # the set score's PC: the same for every measure (`.kgPcScore1`)
         for(ph in phenos){
-          s <- .kgFrySet(sx, P[[ph]]$phv, P[[ph]]$cvd, P[[ph]]$pt, ct_lvl, ct_ref, minN)
+          s <- .kgFrySet(sx, P[[ph]]$phv, P[[ph]]$cvd, P[[ph]]$pt, ct_lvl, ct_ref, minN, pc1 = pc1)
           if(!is.null(s)) set_rows[[length(set_rows)+1]] <- .kgSetRow(s, la$display, ph, P[[ph]]$cvn, P[[ph]]$pt, contrast, subset_note)
           set_scores[[length(set_scores)+1]] <- .kgSetScores(s, la$display, ph)
         }

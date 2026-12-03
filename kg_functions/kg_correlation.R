@@ -272,7 +272,10 @@ kgFeatureCorr <- function(var_id_a, var_id_b,
 
 # ==============================================================================
 # kgPhenoGroup - phenotype x GROUPING screen (frame F35)
-#   OUT: Phenotype, N, Groups, Statistic, P_value, Direction, Box, Adjusted_p_value, Effect, Effect_type
+#   OUT: Phenotype, N, Groups, Statistic, P_value, Direction, Box, Adjusted_p_value, Effect, Effect_type, Coefficient,
+#        Donors_per_group
+#        Donors_per_group (2026-11-29) = donors per level among the values tested, 'level:n|level:n' in the `Groups` order
+#        (the counts behind N, so the answer can say how few donors a group has). Appended LAST.
 #        Box = per level 'level:min,q1,median,q3,max', levels joined by '|' (F35's turn-2 box view)
 #        Effect (2026-10-12, the page's volcano needs an effect size comparable across phenotypes): 2 levels ->
 #        rank-biserial r = 2*U/(n1*n2) - 1 from the SAME ranks as the Wilcoxon test, in [-1, 1], positive = the
@@ -426,7 +429,10 @@ kgFeatureCorr <- function(var_id_a, var_id_b,
         Phenotype = pc, N = nn, Groups = paste(glev, collapse = "/"),
         Statistic = signif(as.numeric(ct$statistic), 3), P_value = signif(ct$p.value, 3),
         Direction = "differs across groups (categorical)", Box = "",
-        Effect = signif(cvv, 3), Effect_type = "Cramer's V", Coefficient = NA_real_, stringsAsFactors = FALSE)
+        Effect = signif(cvv, 3), Effect_type = "Cramer's V", Coefficient = NA_real_,
+        Donors_per_group = paste(vapply(glev, function(g) paste0(g, ":", if(g %in% rownames(tabc)) sum(tabc[g, ]) else 0L),
+                                        character(1)), collapse = "|"),
+        stringsAsFactors = FALSE)
       next
     }
     y <- suppressWarnings(as.numeric(m[[pc]][keep])); names(y) <- rid
@@ -505,21 +511,41 @@ kgFeatureCorr <- function(var_id_a, var_id_b,
       q <- stats::quantile(v, c(0, .25, .5, .75, 1), na.rm = TRUE, names = FALSE)
       paste0(g, ":", paste(signif(q, 4), collapse = ","))
     }, character(1))
+    # donors per level among the values tested (2026-11-29, user: "go ahead with 1 and 2"): the counts behind N
+    gn <- paste(vapply(glev, function(g) paste0(g, ":", sum(gg == g, na.rm = TRUE)), character(1)), collapse = "|")
     rows[[length(rows)+1]] <- data.frame(
       Phenotype = pc, N = length(yy), Groups = paste(glev, collapse = "/"),
       Statistic = signif(stat, 3), P_value = signif(p, 3), Direction = dir,
       Box = paste(bx, collapse = "|"),
       Effect = signif(eff, 3), Effect_type = eff_type,
-      Coefficient = signif(coef_raw, 4),
+      Coefficient = signif(coef_raw, 4), Donors_per_group = gn,
       stringsAsFactors = FALSE)
   }
-  if(length(rows) == 0) return("RES-NO")
+  if(length(rows) == 0){
+    # ⚠ SAY WHICH GROUP HAS NO DATA (2026-11-21, user: "Yes, plan fixes"): MEASURED, "Type 1 vs No diabetes" on insulin secretion gave
+    # a bare RES-NO - none of the 18 Type 1 donors has a secretion value (one has 3 stimulation indices), and every measure needs >= 2
+    # donors a group. The group with the fewest donors holding a value on any asked measure, its size, that count and the measures.
+    if(length(glev) >= 2){
+      have <- vapply(glev, function(g){
+        ids <- rid[grp == g]
+        max(c(0, vapply(phen_cols, function(pc){
+          v <- m[[pc]][keep]; names(v) <- rid; v <- v[ids]
+          if(identical(.kgInferType(m[[pc]]), "disc")) sum(!is.na(v) & !(as.character(v) %in% c("", "NA")))
+          else sum(is.finite(suppressWarnings(as.numeric(v))))
+        }, numeric(1))))
+      }, numeric(1))
+      k <- which.min(have)
+      if(have[k] < 2) return(sprintf("RES-NO-GROUPDATA;%s;%d;%d;%d", glev[k], sum(grp == glev[k]), as.integer(have[k]), length(phen_cols)))
+    }
+    return("RES-NO")
+  }
 
   out <- do.call(rbind, rows)
   out$Adjusted_p_value <- signif(stats::p.adjust(out$P_value, method = "BH"), 3)
   # the effect columns go LAST, after Adjusted_p_value, so every existing column keeps its position; `Coefficient` (the
   # linear model's group term in the phenotype's own units, NA without covariates) after them
-  out <- out[, c(setdiff(names(out), c("Effect", "Effect_type", "Coefficient")), "Effect", "Effect_type", "Coefficient")]
+  out <- out[, c(setdiff(names(out), c("Effect", "Effect_type", "Coefficient", "Donors_per_group")),
+                 "Effect", "Effect_type", "Coefficient", "Donors_per_group")]
   out <- out[order(out$P_value), ]
   ts <- format(Sys.time(), "%Y%m%d_%H%M%S"); safe <- function(s) gsub("[^A-Za-z0-9]", "_", s)
   utils::write.csv(out, paste0("kg_pheno_group_", safe(gcol), "_", ts, ".csv"), row.names = FALSE)

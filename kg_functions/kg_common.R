@@ -529,7 +529,7 @@
 # ⚠ `sym` MAPS THE LIBRARY KEY BACK TO A READABLE SYMBOL. fgsea's leadingEdge is expressed in
 # whatever the sets are keyed on (entrez for the gene libraries), which is unreadable in a tooltip.
 # The caller holds the Key -> Symbol map, so it is passed in rather than re-derived here.
-.kgFgsea <- function(ranks, library, fdr = 0.05, sym = NULL, score_type = "std"){
+.kgFgsea <- function(ranks, library, fdr = 0.05, sym = NULL, score_type = "std", only = NULL){
   library(fgsea); .kgSetPaths()
   # ⚠ fgsea's p-values come from a permutation procedure, so WITHOUT A SEED the same question
   # on the same data returns slightly different numbers each run. Every deployed GSEA path
@@ -538,6 +538,17 @@
   set.seed(42)
   lib <- .kgLoadLibrary(library)
   if(is.null(lib)) return(NULL)
+  # ⚠ ONLY THE CALLER'S SETS (2026-11-21, a pathway-topic question: the agent's chosen GO ids). `only` = set ids (the library's
+  # names, e.g. "GO:0006915"). fgsea's P for a set is its own, so fewer sets change no set's P beyond the seeded sampling; the
+  # caller corrects across its own family. NULL / empty = every set, exactly as before.
+  # ⚠ THE NAMES GO WITH THE SETS (fix 2026-11-21 21:45): `lib$term` is in the same order as `lib$sets` and `nm` below pairs them by
+  # position, so cutting `sets` alone gave each kept set another term's name (MEASURED: GO:0006979 "response to oxidative stress"
+  # came back as "transition metal ion transport"). Cut both with one mask.
+  if(length(only)){
+    k <- names(lib$sets) %in% only
+    lib$sets <- lib$sets[k]; if(!is.null(lib$term)) lib$term <- lib$term[k]
+    if(!length(lib$sets)) return(NULL)
+  }
   ranks <- ranks[!is.na(ranks) & is.finite(ranks)]
   if(length(ranks) < 10) return(NULL)
   # ⚠ ONE WORKER — NO FORKS INSIDE Rserve (user 2026-10-12: "go ahead with 1 worker"). With nproc = 4 BiocParallel forks
@@ -552,8 +563,13 @@
   # "add maxSize = 500 ... so it matches the Omics View"). Without it the kg path also tested pathways over 500 genes (KEGG
   # "Metabolic pathways"), which shifted fgsea's seeded sampling and the BH count: MEASURED on the S6A ComBat ranked list,
   # ECM-receptor NES 1.96 / P_adj 0.0014 here vs 1.94 / 0.0015 in the Omics View; with the same limit both give 1.94 / 0.0015.
+  # ⚠ NO UPPER SIZE FOR THE CALLER'S CHOSEN SETS (2026-11-21, user "A, yes dry run"): 500 is the whole-collection default (Broad GSEA,
+  # clusterProfiler, the Omics View), which keeps broad terms from crowding a scan of thousands; a test of a few chosen terms (`only`)
+  # is targeted, where fgsea's own default has no cap. MEASURED on TOLLIP: "cell death" (1,001 measured genes) NES -1.45, P 2.3e-06.
+  # Every whole-library run (only = NULL) keeps 500.
   res <- try(fgsea::fgsea(pathways = lib$sets, stats = ranks,
-                          minSize = .kgLibMinSize(library), maxSize = 500, scoreType = score_type, nproc = 1), silent = TRUE)
+                          minSize = .kgLibMinSize(library), maxSize = if(length(only)) length(ranks) - 1L else 500,
+                          scoreType = score_type, nproc = 1), silent = TRUE)
   if(inherits(res, "try-error") || is.null(res) || nrow(res) == 0) return(NULL)
   res <- as.data.frame(res)
   nm  <- if(!is.null(lib$term)) setNames(lib$term, names(lib$sets)) else NULL
@@ -906,6 +922,76 @@
     length(unique(v)) >= 2
   }, logical(1))
   covs[keep]
+}
+
+# ------------------------------------------------------------------------------------------------
+# .kgLmBatch -- `.kgLmCell` for EVERY feature of one layer x one phenotype at once (2026-11-17).
+# ------------------------------------------------------------------------------------------------
+# ⚠ WHY: MEASURED on "How does inflammation affect insulin secretion?" - 385 genes x 20 measures x 4 layers = 15,852 cells, one
+# `stats::lm` + summary each, ~95 s of a 137 s answer. The model is the SAME for every feature of a layer x phenotype, so it is
+# fitted once: `limma::lmFit` with the cell's design and ORDINARY t (no eBayes - the cell is lm, not moderated): beta /
+# (stdev.unscaled * sigma), P = 2 pt(-|t|, df.residual), the numbers `summary.lm` gives.
+# ⚠ THE CELL'S RULES, KEPT: the same donors (`phv` x `cvd`, complete cases of phenotype + covariates; each feature's own finite
+# values on top - lmFit fits each feature on its own values); the same continuous / two-group branches and "rest" recode; N = the
+# feature's complete donors, under minN -> no row; a two-group feature missing a group -> no row. A covariate that is constant on
+# ONE feature's donors is aliased in that feature's fit and drops out - the same fit `.kgVaryingCovs` gives the cell.
+# Returns per-feature vectors (NA = no row) or NULL when the cell's >2-group omnibus applies (the caller keeps the per-feature cell).
+.kgLmBatch <- function(Y, phv, cvd, ptype, contrast = "", ref = "", minN = 10){
+  if(is.null(dim(Y)) || !nrow(Y) || !requireNamespace("limma", quietly = TRUE)) return(NULL)
+  nf <- nrow(Y)
+  none <- function() list(N = rep(NA_integer_, nf), Effect = rep(NA_real_, nf), t = rep(NA_real_, nf), P = rep(NA_real_, nf),
+                          EffectType = NA_character_, n_levels = NA_integer_)
+  don <- intersect(colnames(Y), names(phv))
+  if(!is.null(cvd) && ncol(cvd)) don <- intersect(don, rownames(cvd))
+  if(length(don) < minN) return(none())
+  d <- data.frame(.ph = phv[don], row.names = don, stringsAsFactors = FALSE)
+  if(!is.null(cvd) && ncol(cvd)) d <- cbind(d, cvd[don, , drop = FALSE])
+  covn <- setdiff(names(d), ".ph")
+  if(ptype == "cont"){
+    d$.ph <- suppressWarnings(as.numeric(as.character(d$.ph)))
+    d <- d[stats::complete.cases(d), , drop = FALSE]
+    et <- "slope"; nl <- NA_integer_; jn <- ".ph"; grp <- NULL
+  } else {
+    d$.ph <- as.character(d$.ph)
+    d <- d[!is.na(d$.ph) & d$.ph != "" & d$.ph != "NA", , drop = FALSE]
+    if(identical(ref, "rest") && nzchar(contrast) && !identical(contrast, "anova")){
+      d$.ph <- ifelse(d$.ph == contrast, contrast, "rest")
+      if(sum(d$.ph == contrast) < 3) return(none())
+    }
+    lv <- unique(d$.ph); named <- nzchar(contrast) && !identical(contrast, "anova")
+    if(!(named || length(lv) == 2)) return(NULL)                    # the omnibus: per feature, as before
+    if(named){ a <- contrast; b <- ref } else { a <- lv[1]; b <- lv[2] }
+    d <- d[d$.ph %in% c(a, b), , drop = FALSE]
+    d$.ph <- factor(d$.ph, levels = c(b, a))
+    d <- d[stats::complete.cases(d), , drop = FALSE]
+    et <- "meanDiff"; nl <- 2L; jn <- paste0(".ph", a); grp <- d$.ph
+  }
+  if(nrow(d) < minN) return(none())
+  cn <- .kgVaryingCovs(d, covn)
+  X <- stats::model.matrix(stats::as.formula(paste0("~ .ph", if(length(cn))
+         paste0(" + ", paste(sprintf("`%s`", cn), collapse = " + ")) else "")), data = d)
+  j <- match(jn, colnames(X)); if(is.na(j)) return(none())
+  Ym <- Y[, rownames(d), drop = FALSE]; storage.mode(Ym) <- "double"
+  fit <- suppressMessages(suppressWarnings(limma::lmFit(Ym, X)))     # quiet "coefficients not estimable" (an aliased covariate)
+  beta <- fit$coefficients[, j]; se <- fit$stdev.unscaled[, j] * fit$sigma
+  tt <- beta / se; P <- 2 * stats::pt(-abs(tt), fit$df.residual)
+  ok <- is.finite(Ym)
+  N <- as.integer(rowSums(ok))
+  keep <- N >= minN & is.finite(beta)
+  if(!is.null(grp)){                                                # both groups among the feature's own donors
+    ga <- grp == levels(grp)[2]
+    keep <- keep & rowSums(ok[, ga, drop = FALSE]) > 0 & rowSums(ok[, !ga, drop = FALSE]) > 0
+  }
+  list(N = ifelse(keep, N, NA_integer_), Effect = ifelse(keep, beta, NA_real_), t = ifelse(keep, tt, NA_real_),
+       P = ifelse(keep, P, NA_real_), EffectType = et, n_levels = nl)
+}
+
+# one feature's cell from a `.kgLmBatch` result (`B` = list(rows = the layer matrix rows, res = the result)), in `.kgLmCell`'s shape
+.kgBatchCell <- function(B, ri){
+  k <- match(ri, B$rows); if(is.na(k)) return(NULL)
+  r <- B$res; if(is.na(r$N[k])) return(NULL)
+  list(N = r$N[k], Effect = r$Effect[k], EffectType = r$EffectType, t = r$t[k], P = r$P[k],
+       Direction = ifelse(r$Effect[k] > 0, "up", "down"), n_levels = r$n_levels)
 }
 
 # ------------------------------------------------------------------------------------------------

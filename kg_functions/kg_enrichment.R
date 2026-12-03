@@ -121,9 +121,12 @@
 # Verified present on proc_metabolite_combat_* (compound, hmdb_id, kegg_id, gem_id, ...),
 # so metabolite enrichment needs NO external id mapping.
 #
-# RANKING  GSEA ranks by Effect (the coefficient / log2FC), matching the deployed
-#          performGSEA default rank.stat = "coef" (user ruling 2026-07-20). Both stores
-#          also carry the t-statistic, so the alternative remains available without a refit.
+# RANKING  GSEA ranks by the limma t-statistic (2026-11-27, user: "Yes, apply it", after the comparison of both rankings in
+#          knowledge_graph/ingestion/mig_qc/ranking_compare_20261127/; the Omics View switched the same day: t-statistic for every
+#          limma layer, the coefficient for single-cell and contaminants). Both stores carry it: the answer's own screen as
+#          `Statistic` (kg_assoc.csv), the precompute as `Test_statistic`. A layer whose differential has no t-statistic ranks by
+#          Effect, as before. Until 2026-11-27 GSEA ranked by Effect (user ruling 2026-07-20; backup
+#          kg_enrichment.R.bak_20261127_1700_pre_tstat_ranking).
 #
 # Result:  kg_enrichment.csv + a timestamped copy. Returns "RES-OK;<n_sig>".
 #          With `features`, four columns say what was tested: Features_given, Features_matched (of
@@ -330,6 +333,8 @@
   }
   out <- data.frame(FeatureId = ids,
              Effect    = suppressWarnings(as.numeric(d$Effect)),
+             # the screen's limma t-statistic (kg_assoc.R writes it as `Statistic`), the GSEA ranking since 2026-11-27
+             T_statistic = if("Statistic" %in% names(d)) suppressWarnings(as.numeric(d$Statistic)) else NA_real_,
              P_value   = suppressWarnings(as.numeric(d$P_value)),
              Adjusted_p_value = suppressWarnings(as.numeric(adj)),
              stringsAsFactors = FALSE)
@@ -350,7 +355,7 @@
   # sqlite stores '' for a continuous contrast (neo4j uses 'NA' -- the two stores encode
   # this differently, so normalise here rather than at the caller).
   ct <- if(identical(contrast, "anova")) "anova" else contrast
-  q  <- paste('SELECT ID AS FeatureId, Coefficient AS Effect,',
+  q  <- paste('SELECT ID AS FeatureId, Coefficient AS Effect, Test_statistic AS T_statistic,',   # t: the GSEA ranking since 2026-11-27
               'P__value AS P_value, Adjusted_p__value AS Adjusted_p_value',
               'FROM omics_outcomes',
               'WHERE Metadata_ID_col = ? AND Omics_ID = ? AND COALESCE(Contrast, "") = ?')
@@ -456,6 +461,38 @@
   paste0("RES-OK;", n.sig)
 }
 
+# ---- GSEA of a GIVEN RANKING against the library (2026-11-18, user: "R change: GSEA ranked") -----------------------------------------
+# `features` = "key:SYMBOL:score|key:SYMBOL:score|..." (key = the library's identifier, entrez for the gene libraries; SYMBOL = the name,
+# for a readable leading edge), with NO phenotype: one gene's co-expression ranking ("which pathways correlate with TOLLIP?" - every gene
+# ranked by its correlation with it across donors). The usual method for that question; an ORA on every gene past a p cut-off loses the
+# direction and the strength. The test is the shared `.kgFgsea` (seed 42, the Omics View's set sizes, one worker), so it agrees with
+# every other GSEA here. One score per key (the largest |score|). Fewer than 10 ranked keys -> `.kgFgsea` returns nothing -> RES-NO-ENRICH.
+.kgEnrichRankedLibrary <- function(feats, library, fdr.n, only = NULL){
+  # "key:SYMBOL:score" or "key:score": first part = key, last = score, anything between = the symbol
+  kv  <- strsplit(as.character(feats), ":", fixed = TRUE)
+  key <- trimws(vapply(kv, function(x) if(length(x) >= 1) x[1] else "", character(1)))
+  sc  <- suppressWarnings(as.numeric(vapply(kv, function(x) if(length(x) >= 2) x[length(x)] else NA_character_, character(1))))
+  sy  <- trimws(vapply(kv, function(x) if(length(x) >= 3) paste(x[2:(length(x) - 1)], collapse = ":") else x[1], character(1)))
+  ok  <- nzchar(key) & !is.na(sc) & is.finite(sc)
+  key <- key[ok]; sc <- sc[ok]; sy <- sy[ok]
+  if(!length(key)) return("RES-NO-FEATURES")
+  o <- order(-abs(sc)); key <- key[o]; sc <- sc[o]; sy <- sy[o]
+  d <- !duplicated(key); key <- key[d]; sc <- sc[d]; sy <- sy[d]
+  er <- .kgFgsea(setNames(sc, key), library, fdr.n, sym = setNames(sy, key), only = only)
+  if(is.null(er) || nrow(er) == 0) return("RES-NO-ENRICH")
+  er$Library    <- library
+  er$Source     <- "ranked_list"          # the caller's own ranking (one gene's correlations across our donors)
+  er$Background <- "ranked list"
+  er$Features_given  <- length(feats)
+  er$Features_ranked <- length(key)
+  er <- er[order(er$Adjusted_p_value), , drop = FALSE]
+  n.sig <- sum(er$Adjusted_p_value < fdr.n, na.rm = TRUE)
+  ts <- format(Sys.time(), "%Y%m%d_%H%M%S"); safe <- function(s) gsub("[^A-Za-z0-9]", "_", s)
+  utils::write.csv(er, paste0("kg_enrichment_ranked_", safe(library), "_", ts, ".csv"), row.names = FALSE)
+  utils::write.csv(er, "kg_enrichment.csv", row.names = FALSE)
+  paste0("RES-OK;", n.sig)
+}
+
 # ---- ORA of a GIVEN feature list (user ruling 2026-09-19) -------------------------------------------
 # See `features` in the header. The universe is formed from the phenotypes' own differentials (never
 # a whole library), so a list is tested only against features that were actually measured and tested.
@@ -521,7 +558,7 @@
 .kgEnrichmentImpl <- function(phenotype, contrast = "", ref = "",
                          omics_layer = "rnaseq", library = "kegg",
                          analysisType = "gsea", covariates = "default",
-                         fdr = "0.05", input = "auto", mode = "tool", features = ""){
+                         fdr = "0.05", input = "auto", mode = "tool", features = "", sets = ""){
   library(RSQLite); library(DBI)
   .kgSetPaths()
   fdr.n <- suppressWarnings(as.numeric(fdr)); if(is.na(fdr.n)) fdr.n <- 0.05
@@ -561,8 +598,15 @@
     # ⚠ NO PHENOTYPE MEANS NO COHORT UNIVERSE, AND THAT IS A DIFFERENT TEST -- not a failure.
     # See `.kgEnrichListLibrary`. This combination could only ever return RES-NO-DIFFERENTIAL
     # before (the first line of `.kgEnrichFeatureList`), so nothing that works today moves.
-    if(!nzchar(trimws(ifelse(is.null(phenotype) || is.na(phenotype), "", as.character(phenotype)))))
+    if(!nzchar(trimws(ifelse(is.null(phenotype) || is.na(phenotype), "", as.character(phenotype))))){
+      # ⚠ A RANKED LIST ("key:SYMBOL:score" on every entry: three parts, the last a number) IS A GSEA, not an ORA (2026-11-18,
+      # `.kgEnrichRankedLibrary`). ":" because the servlet allows only [a-zA-Z0-9.-_ ()+/:|,[]] in `features` (KgEnrichment.java
+      # isValidPermissive). Three parts, so a plain list of ids such as "GO:0006915" or "CHEBI:15377" never reads as ranked.
+      # `sets` (2026-11-21): "|"-separated set ids -> the ranked GSEA on those sets only (a pathway-topic question's GO ids)
+      .only <- trimws(strsplit(as.character(if(is.null(sets) || is.na(sets)) "" else sets), "|", fixed = TRUE)[[1]]); .only <- .only[nzchar(.only)]
+      if(all(grepl("^[^:|]+:[^:|]+:[-+]?[0-9]*[.]?[0-9]+([eE][-+]?[0-9]+)?$", feats))) return(.kgEnrichRankedLibrary(feats, library, fdr.n, only = .only))
       return(.kgEnrichListLibrary(feats, library, fdr.n))
+    }
     return(.kgEnrichFeatureList(feats, phenotype, contrast, omics_layer, lp, kp, library,
                                 covariates, input, fdr.n))
   }
@@ -595,11 +639,15 @@
     sig <- de$Key[!is.na(de$Adjusted_p_value) & de$Adjusted_p_value < fdr.n]
     er  <- .kgOra(sig, de$Key, library, fdr.n)
   } else {
-    d2 <- de[!is.na(de$Effect), , drop = FALSE]
-    # one row per identifier, keeping the largest |effect|
-    d2 <- d2[order(-abs(d2$Effect)), , drop = FALSE]
+    # ⚠ RANKED BY THE LIMMA t-STATISTIC (2026-11-27, see RANKING in the header): a differential without one (no column, or
+    # no finite value) ranks by Effect, as before
+    use.t <- "T_statistic" %in% names(de) && any(is.finite(suppressWarnings(as.numeric(de$T_statistic))))
+    de$.rank <- if(use.t) suppressWarnings(as.numeric(de$T_statistic)) else de$Effect
+    d2 <- de[is.finite(de$.rank), , drop = FALSE]
+    # one row per identifier, keeping the largest |ranking value|
+    d2 <- d2[order(-abs(d2$.rank)), , drop = FALSE]
     d2 <- d2[!duplicated(d2$Key), , drop = FALSE]
-    ranks <- setNames(as.numeric(d2$Effect), d2$Key)
+    ranks <- setNames(as.numeric(d2$.rank), d2$Key)
     # the Key -> Symbol map the annotation join already produced, so the leading edge comes back
     # as gene symbols rather than the library's internal ids
     .sym <- setNames(as.character(d2$Symbol), as.character(d2$Key))

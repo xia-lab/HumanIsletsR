@@ -246,6 +246,34 @@
 
   con <- dbConnect(SQLite(), db.path); on.exit(dbDisconnect(con), add = TRUE)
   A <- .kgCorrSide(con, res, m, rec, a, a_type, lay_a, phenos_all, minN); if(is.null(A)) return("RES-NO-SIDE-A")
+  # ⚠ EACH REACTION WITH ITS OWN GENES (2026-11-21, user: "I asked you fix the question!" -> "Yes, draft it"; "how is gene expression
+  # correlated to Metabolic flux (HG/LG ratio)?"). b = "own_genes" on a REACTION side: the genes of each reaction's Human-GEM gene
+  # rule (the flux table's `genes` column, e.g. "CPT1A or CPT1C or CPT1B"; an "and" complex counts each of its genes) are read from
+  # side B's layer(s), and ONLY those pairs are kept below - so BH runs over exactly the pairs asked, never the full grid of mostly
+  # unrelated reaction-gene pairs. Every other `b` is unchanged.
+  own_map <- NULL
+  if(identical(tolower(trimws(b)), "own_genes")){
+    if(!all(A$meta$Entity == "reaction")) return("RES-NO-SIDE-A")
+    rules <- list()
+    for(ln in unique(A$meta$Layer)){
+      lp <- .kgScreenLayer(ln); if(is.null(lp)) next
+      ft <- try(DBI::dbGetQuery(con, paste0("SELECT ", lp[2], " AS rxn, genes, subsystem, description FROM ", lp[1])), silent = TRUE)
+      if(inherits(ft, "try-error") || !nrow(ft)) next
+      ft$Layer <- ln; rules[[length(rules) + 1]] <- ft
+    }
+    if(!length(rules)) return("RES-NO-SIDE-B")
+    rules <- do.call(rbind, rules)
+    gl <- lapply(as.character(rules$genes), function(g){
+      w <- strsplit(ifelse(is.na(g), "", g), "[[:space:]()]+")[[1]]
+      unique(w[nzchar(w) & !(tolower(w) %in% c("or", "and"))])
+    })
+    own_map <- data.frame(rxn = rep(as.character(rules$rxn), lengths(gl)), Layer = rep(rules$Layer, lengths(gl)),
+                          gene = unlist(gl), subsystem = rep(as.character(rules$subsystem), lengths(gl)),
+                          description = rep(as.character(rules$description), lengths(gl)), stringsAsFactors = FALSE)
+    own_map <- own_map[paste0(own_map$rxn, "@@", own_map$Layer) %in% paste0(A$meta$Id, "@@", A$meta$Layer), , drop = FALSE]
+    if(!nrow(own_map)) return("RES-NO-SIDE-B")
+    b <- paste(sort(unique(own_map$gene)), collapse = ";"); b_type <- "gene"
+  }
   B <- .kgCorrSide(con, res, m, rec, b, b_type, lay_b, phenos_all, minN); if(is.null(B)) return("RES-NO-SIDE-B")
 
   # ---- donors: shared, optionally subset ----
@@ -287,6 +315,30 @@
   }
 
   At <- t(Am); Bt <- t(Bm)                      # donors x items
+  if(!is.null(own_map)){
+    # ⚠ ONLY THE OWN PAIRS ARE COMPUTED (own_genes, 2026-11-21). The full A x B grid with a pairwise-complete Spearman loops in R over
+    # every cell when values are missing, and the flux layers are (187-371 donors per reaction) - MEASURED: the HG/LG ratio grid
+    # (~2,765 x ~1,400) ran > 10 min without finishing. The ~7,800 own pairs one by one take seconds. The same statistics: Pearson on
+    # each pair's complete donors, Spearman = Pearson on their ranks (as cor() does pairwise), the same t-test p as `pfun` below.
+    pa <- match(paste0(own_map$rxn, "@@", own_map$Layer), paste0(A$meta$Id, "@@", A$meta$Layer))
+    bi <- split(seq_len(nrow(B$meta)), toupper(B$meta$Token))[toupper(own_map$gene)]
+    bi[vapply(bi, is.null, logical(1))] <- list(integer(0))
+    keep <- !is.na(pa)
+    ia <- rep(pa[keep], lengths(bi[keep])); ib <- as.integer(unlist(bi[keep], use.names = FALSE))
+    own_sub  <- rep(own_map$subsystem[keep],   lengths(bi[keep]))
+    own_desc <- rep(own_map$description[keep], lengths(bi[keep]))
+    if(!length(ia)) return("RES-NO")
+    N <- integer(length(ia)); rp <- rs <- rep(NA_real_, length(ia))
+    for(k in seq_along(ia)){
+      x <- At[, ia[k]]; y <- Bt[, ib[k]]; ok <- !is.na(x) & !is.na(y); N[k] <- sum(ok)
+      if(N[k] < 3) next
+      rp[k] <- suppressWarnings(stats::cor(x[ok], y[ok])); rs[k] <- suppressWarnings(stats::cor(rank(x[ok]), rank(y[ok])))
+    }
+    pfun <- function(R){ Tt <- R * sqrt((N - 2) / (1 - R^2)); p <- 2 * stats::pt(-abs(Tt), N - 2); p[!is.finite(p)] <- NA_real_; p }
+    Rp <- Rs <- Pp <- Ps <- NULL
+    if(method %in% c("both", "pearson")){ Rp <- rp; Pp <- pfun(Rp) }
+    if(method %in% c("both", "spearman")){ Rs <- rs; Ps <- pfun(Rs) }
+  } else {
   N  <- crossprod(!is.na(At), !is.na(Bt))       # pairwise complete n
   pfun <- function(R){ Tt <- R * sqrt((N - 2) / (1 - R^2)); p <- 2 * stats::pt(-abs(Tt), N - 2); p[!is.finite(p)] <- NA_real_; p }
   Rp <- Rs <- Pp <- Ps <- NULL
@@ -296,11 +348,14 @@
   if(method %in% c("both", "spearman")){
     Rs <- suppressWarnings(stats::cor(At, Bt, method = "spearman", use = "pairwise.complete.obs")); Ps <- pfun(Rs)
   }
+  }   # own_genes: N / Rp / Rs / Pp / Ps are already one value per own pair, and `ia` / `ib` name the pairs
   RR <- if(!is.null(Rp)) Rp else Rs
   if(is.null(RR)) return("RES-NO")
 
+  if(is.null(own_map)){                         # own_genes: `ia` / `ib` were set with the own pairs above
   ia <- rep(seq_len(nrow(A$meta)), times = nrow(B$meta))
   ib <- rep(seq_len(nrow(B$meta)), each  = nrow(A$meta))
+  }
   out <- data.frame(
     Feature_A = A$meta$Token[ia], Symbol_A = A$meta$Symbol[ia], Kind_A = A$meta$Kind[ia],
     Entity_A = A$meta$Entity[ia], Layer_A = A$meta$Layer[ia],
@@ -313,6 +368,7 @@
     Spearman_rho = if(!is.null(Rs)) signif(as.vector(Rs), 3) else NA_real_,
     Spearman_p   = if(!is.null(Ps)) signif(as.vector(Ps), 4) else NA_real_,
     Covariates = cov_note, Subset = subset_note, stringsAsFactors = FALSE)
+  if(!is.null(own_map)){ out$Subsystem_A <- own_sub; out$Description_A <- own_desc }   # the reaction's own words (own_genes only)
 
   # drop self-pairs on the CANONICAL id + layer (a named token and an "all"-side row can be
   # the same feature under different display names).

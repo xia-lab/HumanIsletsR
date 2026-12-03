@@ -81,7 +81,7 @@
                         layers = "all", covariates = "default", use_raw = FALSE,
                         minN = 30, boot = 0, seed = 1,
                         maxPairs = 1000, maxMediators = 150, minDF = 10,
-                        subset = "all"){   # `subset` LAST: positional callers unaffected
+                        subset = "all", minLevelN = 10){   # `subset`, then `minLevelN` (2026-11-21) LAST: positional callers unaffected
   .kgSetPaths()
   suppressPackageStartupMessages({ library(DBI); library(RSQLite) })
 
@@ -92,6 +92,7 @@
   # unparseable value rather than a guess.
   .int <- function(x, d){ v <- suppressWarnings(as.integer(x)); if(is.na(v)) d else v }
   minN         <- .int(minN, 30L);   minDF        <- .int(minDF, 10L)
+  minLevelN    <- .int(minLevelN, 10L); lowN <- -1L; lowLv <- NA_character_; nLowSkip <- 0L   # the per-group floor (2026-11-21)
   boot         <- .int(boot, 0L);    seed         <- .int(seed, 1L)
   maxPairs     <- .int(maxPairs, 1000L)
   maxMediators <- .int(maxMediators, 150L)
@@ -111,14 +112,27 @@
   meta_names <- names(m); rec <- as.character(m[["record_id"]])
 
   # ---- exposure: a real column, reduced to TWO named levels -------------------
+  # ... or (2026-11-13, a mechanism answer whose cause is a MEASURE) the column as it is: levels
+  # "continuous" keeps its own values (e.g. BMI), so the a path is the mediator per unit of exposure
+  # and the total and direct effects are the outcome per unit. Any other `levels` is the two-level
+  # case, unchanged.
   if(!nzchar(exposure) || !(exposure %in% meta_names)) return("RES-NO-EXPOSURE")
-  lv <- trimws(strsplit(levels, "[,;]")[[1]]); lv <- lv[nzchar(lv)]
-  if(length(lv) != 2) return("RES-NO-LEVELS")
-  expo_raw <- as.character(m[[exposure]]); names(expo_raw) <- rec
-  keep_don <- rec[!is.na(expo_raw) & expo_raw %in% lv]
-  if(length(keep_don) < minN) return("RES-NO-LEVELS")
-  # 0 = lv[2] (reference), 1 = lv[1]; the sign of every coefficient follows this.
-  expo <- stats::setNames(as.numeric(expo_raw[keep_don] == lv[1]), keep_don)
+  if(identical(tolower(trimws(as.character(levels))), "continuous")){
+    if(!identical(.kgPhenoType(m, exposure), "cont")) return("RES-NO-LEVELS")
+    expo_num <- suppressWarnings(as.numeric(as.character(m[[exposure]]))); names(expo_num) <- rec
+    keep_don <- rec[!is.na(expo_num)]
+    if(length(keep_don) < minN) return("RES-NO-LEVELS")
+    lv <- c("continuous", "")
+    expo <- expo_num[keep_don]
+  } else {
+    lv <- trimws(strsplit(levels, "[,;]")[[1]]); lv <- lv[nzchar(lv)]
+    if(length(lv) != 2) return("RES-NO-LEVELS")
+    expo_raw <- as.character(m[[exposure]]); names(expo_raw) <- rec
+    keep_don <- rec[!is.na(expo_raw) & expo_raw %in% lv]
+    if(length(keep_don) < minN) return("RES-NO-LEVELS")
+    # 0 = lv[2] (reference), 1 = lv[1]; the sign of every coefficient follows this.
+    expo <- stats::setNames(as.numeric(expo_raw[keep_don] == lv[1]), keep_don)
+  }
 
   # ---- outcomes: parent concepts expand to their children ---------------------
   ptoks  <- trimws(strsplit(phenotypes, "[,;]")[[1]]); ptoks <- ptoks[nzchar(ptoks)]
@@ -202,7 +216,9 @@
         # kg_assoc does the same with `covcols_for`: adjusting an outcome for itself
         # regresses away the very effect under test. Real here, not hypothetical --
         # .kgExpandPhenotypes("gsis") returns culturetime2 among its columns.
-        covcols <- setdiff(covuniv, ph)
+        # ... and the EXPOSURE is never a covariate either (2026-11-13): BMI is a default covariate,
+        # and holding it fixed while testing it leaves nothing to test.
+        covcols <- setdiff(covuniv, c(ph, exposure))
         cb_all  <- if(length(covcols)) covbase[, covcols, drop = FALSE] else NULL
 
         # ---- ONE complete-case set for all three fits --------------------------
@@ -214,6 +230,17 @@
         # the exposure must still carry BOTH levels after the drops
         if(length(don) < minN) next
         e <- expo[don]; if(length(unique(e)) < 2) next
+        # ⚠ EACH GROUP NEEDS ITS OWN DONORS (2026-11-21, user: "Yes, plan fixes"): MEASURED, Type 1 vs No diabetes gave 15 rows on N = 242
+        # with effects (PM 0.60 - 1.03) - every one resting on ONE Type 1 donor; the total floor (minN) never looked at the groups.
+        # A two-level exposure: both groups need >= minLevelN donors in this pair's complete-case set, else the pair is skipped.
+        if(!identical(lv[1], "continuous")){
+          nlv <- c(sum(e == 1), sum(e == 0))
+          if(min(nlv) < minLevelN){
+            kk <- which.min(nlv); if(min(nlv) > lowN){ lowN <- min(nlv); lowLv <- lv[kk] }
+            nLowSkip <- nLowSkip + 1L
+            next
+          }
+        }
         y   <- suppressWarnings(as.numeric(phframe[don, ph]))
         med <- as.numeric(med_all[don])
 
@@ -321,7 +348,10 @@
     }
   }
 
-  if(length(rows) == 0) return("RES-NO")
+  if(length(rows) == 0){
+    if(nLowSkip > 0L) return(sprintf("RES-NO-GROUPN;%s;%d;%d", lowLv, as.integer(max(lowN, 0L)), as.integer(minLevelN)))
+    return("RES-NO")
+  }
   out <- do.call(rbind, rows)
   # BH across exactly the tests asked -- the a-path and the direct model each get their
   # own family, because they answer different questions (R6: never one pooled FDR).

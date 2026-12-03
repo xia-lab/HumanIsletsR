@@ -3,6 +3,7 @@
 # taken TOGETHER (op#14).
 #
 #   features    the RANKED, SIGNIFICANT features the answer is showing -- a comma list.
+#               ONE feature (2026-11-19): its own value is the score, no model (see the one-feature block).
 #               NEVER "all": this panel describes the set the reader is looking at.
 #   outcome     a metadata column holding the groups (e.g. "final_cluster", "diagnosis").
 #   levels      "A,B" -- the TWO classes. A is the POSITIVE class.
@@ -187,6 +188,18 @@
   X <- X[, keep_col, drop = FALSE]
   if(ncol(X) == 0) return("RES-NO")
 
+  # ---- ONE FEATURE: ITS OWN VALUE IS THE SCORE (2026-11-19, user on the lysosome mediation page: "the ROC should also add gene
+  # picker!"). cv.glmnet needs >= 2 predictors (MEASURED 2026-08-12: one feature -> every fold fails -> RES-NO), and one gene
+  # needs no model: the ROC of its own (covariate-adjusted) value IS how well it tells the two groups apart, and its AUC is the
+  # same Mann-Whitney estimate. Nothing is fitted, so nothing has to be kept out of fold. The direction is read from these donors:
+  # a gene LOWER in the first group is scored by its negative, so the AUC is >= 0.5 and `direction` says which way the gene runs.
+  one_gene <- ncol(X) == 1
+  dir_txt <- NA_character_
+  if(one_gene){
+    p_oof <- as.numeric(X[, 1]); y_ok <- y
+    a0 <- .kgRocAUC(p_oof, y_ok)
+    if(is.finite(a0) && a0 < 0.5){ p_oof <- -p_oof; dir_txt <- paste("lower in", lv[1]) } else dir_txt <- paste("higher in", lv[1])
+  } else {
   # ---- OUT-OF-FOLD PROBABILITIES: repeated stratified k-fold, the precompute's scheme ---
   set.seed(seed)
   n <- length(don); oof <- matrix(NA_real_, n, repeats)
@@ -209,6 +222,7 @@
   ok <- is.finite(p_oof)
   if(sum(ok) < minN || length(unique(y[ok])) < 2) return("RES-NO")
   p_oof <- p_oof[ok]; y_ok <- y[ok]
+  }   # one_gene
 
   grid <- seq(0, 1, by = 0.01)
   tpr  <- .kgRocCurve(p_oof, y_ok, grid)
@@ -248,6 +262,13 @@
                    "optimistic for new donors; this describes the displayed set, it is not a",
                    "validation"),
     stringsAsFactors = FALSE)
+  # one feature: what this fit is, and which way the gene runs (two or more features: the output above, unchanged)
+  if(one_gene){
+    out$model <- paste0("one gene, its own value as the score (no model), ", dir_txt)
+    out$caveat <- paste("The direction was read from these same donors, so the AUC is at least 0.5 by construction.",
+                        "It describes these donors and is not a validation.")
+    out$direction <- dir_txt
+  }
 
   ts <- format(Sys.time(), "%Y%m%d_%H%M%S")
   safe <- function(s) gsub("[^A-Za-z0-9]", "_", substr(s, 1, 30))
